@@ -238,7 +238,7 @@ const OLDEST: &str = "v1.0.1";
 
 /// Whether a release tag is `OLDEST` or newer.
 fn supported(tag: &str) -> bool {
-    let v = |t: &str| t.trim_start_matches('v').split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    let v = |t: &str| t.trim_start_matches('v').split(['.', '-']).map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     v(tag) >= v(OLDEST)
 }
 
@@ -403,9 +403,19 @@ pub fn placeholder_outdated() -> bool {
 }
 
 /// skate.'s current build and game depot manifest, from Steam's app info cache.
+/// Steam since December 2026 shards it into `appcache/appinfo/appinfo_XX.vdf` (by a hash, so all are searched).
 fn steam_build() -> Result<(String, String)> {
-    let path = steam()?.path().join("appcache/appinfo.vdf");
-    appinfo_build(&fs::read(&path).with_context(|| format!("reading {}", path.display()))?)
+    let cache = steam()?.path().join("appcache");
+    let mut files: Vec<PathBuf> = match fs::read_dir(cache.join("appinfo")) {
+        Ok(dir) => dir.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.extension().is_some_and(|x| x == "vdf")).collect(),
+        Err(_) => vec![cache.join("appinfo.vdf")],
+    };
+    files.sort();
+    for path in files {
+        let data = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        if let Some(b) = appinfo_build(&data).with_context(|| format!("reading {}", path.display()))? { return Ok(b); }
+    }
+    bail!("Steam has no info on skate. yet: start Steam once, then try again")
 }
 
 /// A binary KeyValues tree, as in appinfo.vdf.
@@ -458,35 +468,56 @@ fn binary_kv(d: &mut &[u8], strings: Option<&[String]>) -> Result<Kv> {
     }
 }
 
-/// skate.'s public build ID and game depot manifest from appinfo.vdf (format v28 or v29).
-fn appinfo_build(data: &[u8]) -> Result<(String, String)> {
+/// skate.'s public build ID and game depot manifest from an appinfo.vdf (format v28, v29, or a v2a shard), None if it lacks skate.
+fn appinfo_build(data: &[u8]) -> Result<Option<(String, String)>> {
+    let skate = |mut entry: &[u8], strings: Option<&[String]>| -> Result<_> {
+        let kv = binary_kv(&mut entry, strings)?;
+        let get = |p: &[&str]| kv.get(&[&["appinfo", "depots"][..], p].concat()).map(str::to_owned);
+        let build = get(&["branches", "public", "buildid"]).context("appinfo.vdf has no build for skate.")?;
+        // Older entries have the manifest ID right under "public".
+        let manifest = get(&[GAME_DEPOT, "manifests", "public", "gid"]).or_else(|| get(&[GAME_DEPOT, "manifests", "public"]))
+            .context("appinfo.vdf has no manifest for skate.")?;
+        Ok(Some((build, manifest)))
+    };
+    let table = |mut t: &[u8], n: u32| (0..n).map(|_| take_str(&mut t)).collect::<Result<Vec<_>>>();
     let mut d = data;
     let magic = take_u32(&mut d)?;
     take_u32(&mut d)?; // universe
     let strings = match magic {
+        // Shard: index, shard count, app count, index/string count/string/data sizes, 8 unknown bytes, then an 80-byte
+        // index entry per app (ID, data offset, size, ...), the string table, and the data (SHA-1, then the tree).
+        0x0756_442a => {
+            let h = (0..7).map(|_| take_u32(&mut d)).collect::<Result<Vec<_>>>()?;
+            let (n, index, nstr, strs) = (h[2], h[3] as usize, h[4], h[5] as usize);
+            take(&mut d, 8)?;
+            let (mut idx, rest) = (take(&mut d, index)?, d);
+            let strings = table(rest.get(..strs).context("appinfo.vdf is cut short")?, nstr)?;
+            for _ in 0..n {
+                let mut e = take(&mut idx, 80)?;
+                let (app, at, size) = (take_u32(&mut e)?, take_u32(&mut e)? as usize, take_u32(&mut e)? as usize);
+                if app != SKATE_APPID { continue; }
+                let entry = rest.get(strs + at..strs + at + size).context("appinfo.vdf is cut short")?;
+                return skate(entry.get(20..).context("appinfo.vdf is cut short")?, Some(&strings));
+            }
+            return Ok(None);
+        }
         0x0756_4429 => {
             let at = u64::from_le_bytes(take(&mut d, 8)?.try_into()?) as usize;
             let mut t = data.get(at..).context("appinfo.vdf is cut short")?;
             let n = take_u32(&mut t)?;
-            Some((0..n).map(|_| take_str(&mut t)).collect::<Result<Vec<_>>>()?)
+            Some(table(t, n)?)
         }
         0x0756_4428 => None,
         _ => bail!("Steam's appinfo.vdf has an unknown format ({magic:#x})"),
     };
     loop {
         let app = take_u32(&mut d)?;
-        if app == 0 { bail!("Steam has no info on skate. yet: start Steam once, then try again"); }
+        if app == 0 { return Ok(None); }
         let size = take_u32(&mut d)? as usize;
         let mut entry = take(&mut d, size)?;
         if app != SKATE_APPID { continue; }
         take(&mut entry, 60)?; // info state, last updated, PICS token, SHA-1, change number, binary SHA-1
-        let kv = binary_kv(&mut entry, strings.as_deref())?;
-        let get = |p: &[&str]| kv.get(&[&["appinfo", "depots"][..], p].concat()).map(str::to_owned);
-        let build = get(&["branches", "public", "buildid"]).context("appinfo.vdf has no build for skate.")?;
-        // Older entries have the manifest ID right under "public".
-        let manifest = get(&[GAME_DEPOT, "manifests", "public", "gid"]).or_else(|| get(&[GAME_DEPOT, "manifests", "public"]))
-            .context("appinfo.vdf has no manifest for skate.")?;
-        return Ok((build, manifest));
+        return skate(entry, strings.as_deref());
     }
 }
 
@@ -688,7 +719,11 @@ fn picker_helper(cmd: &[String]) -> Result<()> {
         && let Err(e) = set_prefix_dialog(&Path::new(&data).join("pfx"), Some(&dir.join("nativepicker.dll"))) {
         eprintln!("picker-helper: couldn't set skate.'s file dialog: {e}");
     }
-    let mut child = Command::new(cmd.first().context("picker-helper: no command to run")?).args(&cmd[1..]).spawn()?;
+    // Steam's container mounts ~ and ~/.local/share apart, so Wine can't rename a mod folder into the desktop's Trash
+    // (EXDEV) and asks to delete it instead. Wine trashes into <dir>/native-picker/Trash then, which this moves on.
+    let trash = dir.join("Trash");
+    let mut child = Command::new(cmd.first().context("picker-helper: no command to run")?).args(&cmd[1..])
+        .env("WINE_HOST_XDG_DATA_HOME", &dir).spawn()?;
     // The DLL falls back to Wine's dialog once this goes stale (3 s).
     let (alive, stop) = (dir.join("picker.alive"), Arc::new(AtomicBool::new(false)));
     let beat = { let (alive, stop) = (alive.clone(), stop.clone()); std::thread::spawn(move || while !stop.load(Ordering::Relaxed) {
@@ -697,6 +732,7 @@ fn picker_helper(cmd: &[String]) -> Result<()> {
     }) };
     let status = loop {
         if let Some(status) = child.try_wait()? { break status; }
+        if let Some(home) = host_trash() { move_trash(&trash, &home); }
         let request = dir.join("picker.request");
         if let Ok(text) = fs::read_to_string(&request) {
             let _ = fs::remove_file(&request);
@@ -710,7 +746,33 @@ fn picker_helper(cmd: &[String]) -> Result<()> {
     stop.store(true, Ordering::Relaxed);
     let _ = beat.join();
     let _ = fs::remove_file(&alive);
+    if let Some(home) = host_trash() { move_trash(&trash, &home); }
     std::process::exit(status.code().unwrap_or(1));
+}
+
+/// The desktop's Trash: `$XDG_DATA_HOME/Trash`, else `~/.local/share/Trash`.
+fn host_trash() -> Option<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()).map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    Some(data.join("Trash"))
+}
+
+/// Moves the finished entries of one XDG trash (files/<name> with info/<name>.trashinfo) into another, renaming on a
+/// clash. An info file without its files entry is one Wine is still writing, and waits.
+fn move_trash(from: &Path, to: &Path) {
+    let Ok(infos) = fs::read_dir(from.join("info")) else { return };
+    for info in infos.flatten() {
+        let Some(name) = info.file_name().to_str().and_then(|n| n.strip_suffix(".trashinfo")).map(str::to_owned) else { continue };
+        let file = from.join("files").join(&name);
+        if fs::symlink_metadata(&file).is_err() { continue; }
+        let _ = fs::create_dir_all(to.join("files")).and_then(|_| fs::create_dir_all(to.join("info")));
+        let free = (0..).map(|i| if i == 0 { name.clone() } else { format!("{name}.{i}") })
+            .find(|n| fs::symlink_metadata(to.join("files").join(n)).is_err() && !to.join("info").join(format!("{n}.trashinfo")).exists());
+        let Some(free) = free else { continue };
+        // ponytail: a rename, so a Mods folder on another drive than the Trash stays in native-picker/Trash
+        if let Err(e) = fs::rename(&file, to.join("files").join(&free)) { eprintln!("picker-helper: couldn't move {name} to the Trash: {e}"); continue; }
+        let _ = fs::rename(info.path(), to.join("info").join(format!("{free}.trashinfo")));
+    }
 }
 
 /// Shows the desktop's picker for a request (id, "file"/"folder", title, filter name, filter like `*.zip;*.r2z`) and
@@ -778,6 +840,20 @@ fn launch_option_runs_bridge() {
 }
 
 #[test]
+fn trash_moves_to_desktop() {
+    let tmp = std::env::temp_dir().join(format!("reskate-trash-{}", std::process::id()));
+    let (from, to) = (tmp.join("wine"), tmp.join("host"));
+    for d in ["files/mod/sub", "info"] { fs::create_dir_all(from.join(d)).unwrap(); }
+    fs::create_dir_all(to.join("files/mod")).unwrap(); // a clash
+    fs::write(from.join("info/mod.trashinfo"), "[Trash Info]\nPath=/x/mod\n").unwrap();
+    fs::write(from.join("info/busy.trashinfo"), "").unwrap(); // Wine hasn't moved it in yet
+    move_trash(&from, &to);
+    assert!(to.join("files/mod.1/sub").is_dir() && to.join("info/mod.1.trashinfo").is_file());
+    assert!(!from.join("files/mod").exists() && from.join("info/busy.trashinfo").exists());
+    fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[test]
 fn launch_option_runs_picker_helper() {
     // A stand-in helper that runs the rest like picker-helper does, after the bridge like with both on.
     let tmp = std::env::temp_dir().join(format!("reskate installer-picker-{}", std::process::id()));
@@ -818,7 +894,8 @@ fn folder_open_reg_edit() {
 
 #[test]
 fn versions() {
-    assert!(supported("v1.0.1") && supported("v2.0.7") && supported("v10.0.0"));
+    assert!(supported("v1.0.1") && supported("v2.0.7") && supported("v10.0.0") && supported("v2.1.4-4")
+        && supported("20261215") && supported("20261209-Hotfix"));
     assert!(!supported("v1.0.0") && !supported("v0.9"));
 }
 
@@ -920,8 +997,21 @@ fn appinfo_reads_skate_build() {
             data.extend((names.len() as u32).to_le_bytes());
             for n in names { data.extend(n.as_bytes()); data.push(0); }
         }
-        let (build, manifest) = appinfo_build(&data).unwrap();
+        let (build, manifest) = appinfo_build(&data).unwrap().unwrap();
         assert_eq!((build.as_str(), manifest.as_str()), ("25617022", "4187479023593343011"));
+        if v29 {
+            // The same tree as a v2a shard: header, index, string table, data (SHA-1 + tree).
+            let strs: Vec<u8> = names.iter().flat_map(|n| [n.as_bytes(), b"\0"].concat()).collect();
+            let blob = [&[0u8; 20][..], &kv].concat();
+            let index = |app: u32, at: u32| [&app.to_le_bytes()[..], &at.to_le_bytes(), &(blob.len() as u32).to_le_bytes(), &[0; 68]].concat();
+            let h = [0x0756_442a, 1, 0, 256, 2, 160, names.len() as u32, strs.len() as u32, 2 * blob.len() as u32];
+            let mut shard: Vec<u8> = h.iter().flat_map(|v| v.to_le_bytes()).chain([0; 8]).collect();
+            shard.extend([index(220, 0), index(SKATE_APPID, blob.len() as u32)].concat());
+            shard.extend([&strs[..], &blob, &blob].concat());
+            assert_eq!(appinfo_build(&shard).unwrap(), Some((build, manifest)));
+            shard[0x2c + 80..0x2c + 84].copy_from_slice(&221u32.to_le_bytes());
+            assert_eq!(appinfo_build(&shard).unwrap(), None);
+        }
     }
     assert!(appinfo_build(&[0x29, 0x44, 0x56, 0x07, 1, 0, 0, 0]).is_err());
 }
